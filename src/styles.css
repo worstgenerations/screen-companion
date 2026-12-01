@@ -180,8 +180,7 @@
 
 /* ---- Siri-style orb ---- */
 .orb-stage {
-  position: absolute;
-  inset: 0;
+  position: relative;
   border-radius: 9999px;
   isolation: isolate;
   animation: orb-hue 18s linear infinite;
@@ -202,6 +201,7 @@
   filter: blur(24px);
   z-index: -1;
   animation: orb-bloom 6s ease-in-out infinite;
+  transition: opacity 90ms ease-out, transform 90ms ease-out;
 }
 
 /* Neon rim light — the Siri edge */
@@ -322,6 +322,18 @@
 }
 .orb-stage[data-mode="speaking"] .orb-swirl-2 {
   animation-duration: 1.2s;
+}
+.orb-stage[data-mode="listening"][data-voice-level="low"]::after {
+  opacity: 0.82;
+  transform: scale(1.06);
+}
+.orb-stage[data-mode="listening"][data-voice-level="medium"]::after {
+  opacity: 0.95;
+  transform: scale(1.16);
+}
+.orb-stage[data-mode="listening"][data-voice-level="high"]::after {
+  opacity: 1;
+  transform: scale(1.28);
 }
 
 @keyframes orb-spin {

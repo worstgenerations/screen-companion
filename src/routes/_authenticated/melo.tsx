@@ -80,15 +80,18 @@ const VOICE_TUNING: Record<string, { rate: number; pitch: number }> = {
   savage: { rate: 1.17, pitch: 0.9 },
 };
 
-const FILLER = /^(uh+|um+|hmm+|mm+|okay|ok|yeah|yep|yes|no|right|cool|alright|ah+|oh+|huh|so|well|thanks|thank you)[.!?, ]*$/i;
+const FILLER = /^(uh+|um+|hmm+|mm+|okay|ok|yeah|yep|right|cool|alright|ah+|oh+|huh|so|well|thanks|thank you)[.!?, ]*$/i;
 const MEANINGFUL_CELLS = 3; // changed grid cells (of 48) that count as a real UI change
 const SPEED_MODES = [
   { id: "fast", name: "Fast", desc: "checks constantly, short answers", tick: 150, gap: 900, width: 1024, q: 0.6 },
-  { id: "balanced", name: "Balanced", desc: "normal checks, clear steps", tick: 350, gap: 2600, width: 1280, q: 0.62 },
-  { id: "deep", name: "Deep", desc: "calmer checks, detailed guidance", tick: 750, gap: 5500, width: 1600, q: 0.7 },
+  { id: "balanced", name: "Balanced", desc: "normal checks, clear steps", tick: 350, gap: 2600, width: 1024, q: 0.62 },
+  { id: "deep", name: "Deep", desc: "calmer checks, detailed guidance", tick: 750, gap: 5500, width: 1024, q: 0.7 },
 ] as const;
 type SpeedMode = (typeof SPEED_MODES)[number];
 const STUCK_AFTER_MS = 15000; // no screen change for this long -> offer help
+const VAD_SILENCE_MS = 700;
+const VAD_MIN_RMS = 0.012;
+type AudioLevel = "quiet" | "low" | "medium" | "high";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type SR = any;
@@ -123,6 +126,7 @@ function Workspace() {
   const [error, setError] = useState<string | null>(null);
   const [sharing, setSharing] = useState(false);
   const [micOn, setMicOn] = useState(false);
+  const [audioLevel, setAudioLevel] = useState<AudioLevel>("quiet");
   const [interim, setInterim] = useState("");
   const [input, setInput] = useState("");
   const [search, setSearch] = useState("");
@@ -147,8 +151,18 @@ function Workspace() {
   modeRef.current = mode;
   const streamRef = useRef<MediaStream | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const audioSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const vadFrameRef = useRef<number | null>(null);
+  const audioLevelRef = useRef<AudioLevel>("quiet");
   const recRef = useRef<SR>(null);
   const micWantedRef = useRef(false);
+  const vadSpeechActiveRef = useRef(false);
+  const voiceEndRequestedRef = useRef(false);
+  const voiceTranscriptRef = useRef("");
+  const lastVoiceAtRef = useRef(0);
   const busyRef = useRef(false);
   const genRef = useRef(0);
   const autoInFlightRef = useRef(false);
@@ -172,15 +186,26 @@ function Workspace() {
     const v = videoRef.current;
     if (!v || !v.videoWidth) return undefined;
     const canvas = document.createElement("canvas");
-    // 1280px keeps small button labels readable while staying light to upload
+    // Keep every preset at or below 1024px; the local diff avoids unchanged uploads.
     const scale = Math.min(1, modeCfgRef.current.width / v.videoWidth);
     canvas.width = Math.round(v.videoWidth * scale);
     canvas.height = Math.round(v.videoHeight * scale);
-    canvas.getContext("2d")!.drawImage(v, 0, 0, canvas.width, canvas.height);
+    const context = canvas.getContext("2d");
+    if (!context) return undefined;
+    context.drawImage(v, 0, 0, canvas.width, canvas.height);
     return canvas.toDataURL("image/jpeg", modeCfgRef.current.q).split(",")[1];
   }, []);
 
   const stopSharing = useCallback(() => {
+    if (autoInFlightRef.current) {
+      genRef.current++;
+      streamAbortRef.current?.abort();
+      busyRef.current = false;
+      autoInFlightRef.current = false;
+      pendingRef.current = null;
+      streamDoneRef.current = true;
+      if (modeRef.current === "thinking") setMode(micWantedRef.current ? "listening" : "idle");
+    }
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     if (videoRef.current) videoRef.current.srcObject = null;
@@ -231,8 +256,18 @@ function Workspace() {
 
   const stopSpeaking = useCallback(() => {
     haltAudio();
+    if (!streamDoneRef.current) {
+      genRef.current++;
+      streamAbortRef.current?.abort();
+      busyRef.current = false;
+      autoInFlightRef.current = false;
+      pendingRef.current = null;
+      streamDoneRef.current = true;
+    }
     replyRef.current = "";
-    if (modeRef.current === "speaking") setMode(micWantedRef.current ? "listening" : "idle");
+    if (modeRef.current === "speaking" || modeRef.current === "thinking") {
+      setMode(micWantedRef.current ? "listening" : "idle");
+    }
   }, [haltAudio]);
 
   const fetchAudio = useCallback(async (text: string): Promise<string | null> => {
@@ -574,16 +609,54 @@ function Workspace() {
   }, [sharing, speed, haltAudio]);
 
   // ---------- hands-free mic ----------
+  const releaseMicResources = useCallback(() => {
+    if (vadFrameRef.current !== null) window.cancelAnimationFrame(vadFrameRef.current);
+    vadFrameRef.current = null;
+    audioSourceRef.current?.disconnect();
+    audioSourceRef.current = null;
+    analyserRef.current = null;
+    micStreamRef.current?.getTracks().forEach((track) => track.stop());
+    micStreamRef.current = null;
+    const audioContext = audioContextRef.current;
+    audioContextRef.current = null;
+    if (audioContext && audioContext.state !== "closed") void audioContext.close().catch(() => {});
+  }, []);
+
   const stopMic = useCallback(() => {
     micWantedRef.current = false;
     recRef.current?.stop();
     recRef.current = null;
+    vadSpeechActiveRef.current = false;
+    voiceEndRequestedRef.current = false;
+    voiceTranscriptRef.current = "";
+    lastVoiceAtRef.current = 0;
+    interimRef.current = "";
+    releaseMicResources();
     setMicOn(false);
     setInterim("");
+    audioLevelRef.current = "quiet";
+    setAudioLevel("quiet");
     if (modeRef.current === "listening") setMode("idle");
-  }, []);
+  }, [releaseMicResources]);
+
+  const interruptForUser = useCallback(() => {
+    if (modeRef.current !== "speaking" && modeRef.current !== "thinking") return;
+    haltAudio();
+    if (busyRef.current) {
+      genRef.current++;
+      streamAbortRef.current?.abort();
+      busyRef.current = false;
+      autoInFlightRef.current = false;
+      pendingRef.current = null;
+      streamDoneRef.current = true;
+    }
+    replyRef.current = "";
+    setError(null);
+    setMode("listening");
+  }, [haltAudio]);
 
   const startMic = useCallback(async () => {
+    if (micWantedRef.current) return;
     setError(null);
     const W = window as unknown as { SpeechRecognition?: SR; webkitSpeechRecognition?: SR };
     const Ctor = W.SpeechRecognition ?? W.webkitSpeechRecognition;
@@ -591,88 +664,157 @@ function Workspace() {
       setError("Hands-free voice needs Chrome or Edge on a computer. You can still type.");
       return;
     }
+    let micStream: MediaStream;
     try {
-      const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true } });
-      s.getTracks().forEach((t) => t.stop());
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true },
+      });
     } catch {
       setError("I need microphone access. Allow it and try again.");
       return;
     }
-    const rec = new Ctor();
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.lang = navigator.language || "en-US";
-    rec.onresult = (e: SR) => {
-      let partial = "";
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        const r = e.results[i];
-        const text: string = r[0].transcript.trim();
-        if (r.isFinal) {
-          setInterim("");
-          interimRef.current = "";
-          if (!text || FILLER.test(text)) continue;
-          // ignore Melo hearing itself
-          if (replyRef.current && replyRef.current.includes(text.toLowerCase())) continue;
-          if (!metricsRef.current.sttFirstMs) metricsRef.current.sttFirstMs = Date.now() - micStartedAtRef.current;
+    try {
+      micStreamRef.current = micStream;
+      const audioContext = new AudioContext();
+      audioContextRef.current = audioContext;
+      await audioContext.resume();
+      const source = audioContext.createMediaStreamSource(micStream);
+      const analyser = audioContext.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.25;
+      source.connect(analyser);
+      audioSourceRef.current = source;
+      analyserRef.current = analyser;
+
+      const rec = new Ctor();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.lang = navigator.language || "en-US";
+      rec.onresult = (e: SR) => {
+        const finals: string[] = [];
+        let partial = "";
+        for (let i = 0; i < e.results.length; i++) {
+          const result = e.results[i];
+          const text: string = result[0].transcript.trim();
+          if (result.isFinal) finals.push(text);
+          else partial += `${text} `;
+        }
+        voiceTranscriptRef.current = finals.join(" ").trim();
+        const heard = [voiceTranscriptRef.current, partial.trim()].filter(Boolean).join(" ").trim();
+        interimRef.current = heard;
+        setInterim(heard);
+        if (heard && !metricsRef.current.sttFirstMs) {
+          metricsRef.current.sttFirstMs = Date.now() - micStartedAtRef.current;
+        }
+        if (
+          partial.trim().split(/\s+/).filter(Boolean).length >= 2 &&
+          !replyRef.current.includes(partial.trim().toLowerCase())
+        ) {
+          interruptForUser();
+        }
+      };
+      rec.onerror = (e: SR) => {
+        if (e.error === "not-allowed") {
+          setError("Microphone blocked. Allow it in your browser.");
+          stopMic();
+        }
+      };
+      rec.onend = () => {
+        const text = (interimRef.current || voiceTranscriptRef.current).trim();
+        voiceEndRequestedRef.current = false;
+        voiceTranscriptRef.current = "";
+        interimRef.current = "";
+        setInterim("");
+        if (text && !FILLER.test(text) && !(replyRef.current && replyRef.current.includes(text.toLowerCase()))) {
           haltAudio();
           replyRef.current = "";
           void sendRef.current({ userText: text, source: "voice" });
-        } else partial += text;
-      }
-      interimRef.current = partial;
-      if (partial) {
-        setInterim(partial);
-        // Barge in as soon as speech is recognizable; cancel stale screen/chat guidance too.
-        if (
-          (modeRef.current === "speaking" || modeRef.current === "thinking") &&
-          partial.split(/\s+/).filter(Boolean).length >= 2 &&
-          !replyRef.current.includes(partial.toLowerCase())
-        ) {
-          haltAudio();
-          if (busyRef.current) {
-            genRef.current++;
-            streamAbortRef.current?.abort();
-            busyRef.current = false;
-            autoInFlightRef.current = false;
-            pendingRef.current = null;
-            streamDoneRef.current = true;
+        }
+        if (micWantedRef.current) {
+          try {
+            rec.start();
+          } catch {
+            /* already running */
           }
-          replyRef.current = "";
-          setMode("listening");
         }
-      }
-    };
-    rec.onerror = (e: SR) => {
-      if (e.error === "not-allowed") {
-        setError("Microphone blocked. Allow it in your browser.");
-        stopMic();
-      }
-    };
-    rec.onend = () => {
-      if (micWantedRef.current) {
-        try {
-          rec.start();
-        } catch {
-          /* already running */
+      };
+      recRef.current = rec;
+      micWantedRef.current = true;
+      rec.start();
+      setMicOn(true);
+      micStartedAtRef.current = Date.now();
+      if (modeRef.current === "idle") setMode("listening");
+
+      const samples = new Uint8Array(analyser.fftSize);
+      let smoothedLevel = 0;
+      let noiseFloor = 0.003;
+      let voicedFrames = 0;
+      let lastLevelPaint = 0;
+      const monitor = () => {
+        const activeAnalyser = analyserRef.current;
+        if (!micWantedRef.current || !activeAnalyser) return;
+        activeAnalyser.getByteTimeDomainData(samples);
+        let sumSquares = 0;
+        for (const sample of samples) {
+          const normalized = (sample - 128) / 128;
+          sumSquares += normalized * normalized;
         }
-      }
-    };
-    recRef.current = rec;
-    micWantedRef.current = true;
-    rec.start();
-    setMicOn(true);
-    micStartedAtRef.current = Date.now();
-    if (modeRef.current === "idle") setMode("listening");
-  }, [stopMic, haltAudio]);
+        const rms = Math.sqrt(sumSquares / samples.length);
+        smoothedLevel = smoothedLevel * 0.65 + rms * 0.35;
+        const threshold = Math.max(VAD_MIN_RMS, noiseFloor * 1.7 + 0.003);
+        const now = performance.now();
+        if (smoothedLevel > threshold) {
+          voicedFrames++;
+          lastVoiceAtRef.current = now;
+          if (voicedFrames >= 3 && !vadSpeechActiveRef.current) {
+            vadSpeechActiveRef.current = true;
+            interruptForUser();
+          }
+        } else {
+          voicedFrames = 0;
+          if (!vadSpeechActiveRef.current) noiseFloor = noiseFloor * 0.96 + smoothedLevel * 0.04;
+          if (vadSpeechActiveRef.current && now - lastVoiceAtRef.current >= VAD_SILENCE_MS) {
+            vadSpeechActiveRef.current = false;
+            voiceEndRequestedRef.current = true;
+            recRef.current?.stop();
+          }
+        }
+        const nextLevel: AudioLevel =
+          smoothedLevel < threshold * 0.75 ? "quiet" : smoothedLevel < threshold * 1.5 ? "low" : smoothedLevel < threshold * 2.5 ? "medium" : "high";
+        if (nextLevel !== audioLevelRef.current && now - lastLevelPaint > 45) {
+          audioLevelRef.current = nextLevel;
+          setAudioLevel(nextLevel);
+          lastLevelPaint = now;
+        }
+        vadFrameRef.current = window.requestAnimationFrame(monitor);
+      };
+      vadFrameRef.current = window.requestAnimationFrame(monitor);
+    } catch {
+      micWantedRef.current = false;
+      recRef.current?.stop();
+      recRef.current = null;
+      vadSpeechActiveRef.current = false;
+      voiceEndRequestedRef.current = false;
+      voiceTranscriptRef.current = "";
+      interimRef.current = "";
+      releaseMicResources();
+      setMicOn(false);
+      setInterim("");
+      audioLevelRef.current = "quiet";
+      setAudioLevel("quiet");
+      setError("Microphone audio could not start. Check browser access and try again.");
+    }
+  }, [haltAudio, interruptForUser, releaseMicResources, stopMic]);
 
   useEffect(
     () => () => {
       micWantedRef.current = false;
       recRef.current?.stop();
+      releaseMicResources();
       haltAudio();
       streamRef.current?.getTracks().forEach((t) => t.stop());
     },
-    [],
+    [haltAudio, releaseMicResources],
   );
 
   // reset per conversation switch
@@ -926,7 +1068,7 @@ function Workspace() {
         <div className="flex-1 overflow-y-auto">
           {turns.length === 0 && !msgs.isLoading ? (
             <div className="mx-auto flex h-full max-w-xl flex-col items-center justify-center px-6 text-center">
-              <span className="orb-stage grid size-24 place-items-center" data-mode={mode}>
+              <span className="orb-stage grid size-24 place-items-center" data-mode={mode} data-voice-level={audioLevel}>
                 <span className="orb-rim" />
                 <span className="orb-swirl orb-swirl-1" />
                 <span className="orb-swirl orb-swirl-2" />
@@ -974,7 +1116,7 @@ function Workspace() {
               {turns.map((t) => (
                 <div key={t.id} className={t.role === "user" ? "flex justify-end" : "flex gap-3"}>
                   {t.role === "assistant" && (
-                    <span className="orb-stage mt-0.5 grid size-6 shrink-0 place-items-center" data-mode={t.id === latestAssistantTurnId ? mode : "idle"}>
+                    <span className="orb-stage mt-0.5 grid size-6 shrink-0 place-items-center" data-mode={t.id === latestAssistantTurnId ? mode : "idle"} data-voice-level={audioLevel}>
                       <span className="orb-swirl orb-swirl-1" />
                       <span className="orb-glass" />
                     </span>
@@ -1041,7 +1183,7 @@ function Workspace() {
                   {mode === "thinking" ? (
                     <Loader2 className="size-4 animate-spin" />
                   ) : (
-                    <span className="orb-stage grid size-5 shrink-0 place-items-center" data-mode={mode} aria-hidden="true">
+                    <span className="orb-stage grid size-5 shrink-0 place-items-center" data-mode={mode} data-voice-level={audioLevel} aria-hidden="true">
                       <span className="orb-rim" />
                       <span className="orb-swirl orb-swirl-1" />
                       <span className="orb-glass" />
@@ -1063,7 +1205,7 @@ function Workspace() {
         <aside className="hidden w-64 shrink-0 flex-col gap-4 border-l border-border bg-card/40 p-4 lg:flex">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <span className="orb-stage grid size-6 shrink-0 place-items-center" data-mode={mode} aria-hidden="true">
+              <span className="orb-stage grid size-6 shrink-0 place-items-center" data-mode={mode} data-voice-level={audioLevel} aria-hidden="true">
                 <span className="orb-rim" />
                 <span className="orb-swirl orb-swirl-1" />
                 <span className="orb-glass" />
