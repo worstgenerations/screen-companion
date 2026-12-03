@@ -22,7 +22,7 @@ const input = z.object({
 const DETAIL: Record<string, string> = {
   fast: "\n\nResponse mode FAST: one short sentence, at most two. Name the exact thing to click and nothing else.",
   balanced: "",
-  deep: "\n\nResponse mode DEEP: you may use up to 6 sentences. Give the next step, briefly why it matters, and what they should expect to see after.",
+  deep: "\n\nResponse mode DEEP: use at most two short sentences. Give the next step, a brief reason, and what they should expect to see after.",
 };
 
 // The Chrome extension (and any same-site page) may call this API directly.

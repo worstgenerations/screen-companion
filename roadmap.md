@@ -10,4 +10,4 @@ Source spec: MELO AI — Transform into a fast, real-time AI assistant (uploaded
 - [ ] 6. Real-device test of voice + screen share + extension (needs the user's computer).
 - [x] 7. Verify the extension package includes chat, microphone input, page capture, and spoken replies; JavaScript syntax checks pass.
 - [x] 8. Speed up live screen-change checks, make voice barge-in cancel stale guidance, and surface Siri-style listening/speaking feedback.
-- [ ] 9. Add microphone VAD barge-in, faster turn-finalization, live audio levels, and robust reset of voice and screen-check states.
+- [x] 9. Add local microphone VAD barge-in, 700ms silence turn-finalization, live audio levels, and robust voice/screen-check resets; simulated-mic check passed.

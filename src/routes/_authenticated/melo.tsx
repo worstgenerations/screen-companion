@@ -233,6 +233,7 @@ function Workspace() {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const speakTokenRef = useRef(0);
   const speakWatchRef = useRef<number | null>(null);
+  const speakFetchesRef = useRef(new Set<AbortController>());
 
   const queueRef = useRef<{ text: string; audio: Promise<string | null> }[]>([]);
   const playingRef = useRef(false);
@@ -246,8 +247,11 @@ function Workspace() {
     const a = audioRef.current;
     if (a) {
       a.pause();
+      if (a.src.startsWith("blob:")) URL.revokeObjectURL(a.src);
       a.src = "";
     }
+    for (const controller of speakFetchesRef.current) controller.abort();
+    speakFetchesRef.current.clear();
     audioRef.current = null;
     queueRef.current = [];
     playingRef.current = false;
@@ -272,9 +276,12 @@ function Workspace() {
 
   const fetchAudio = useCallback(async (text: string): Promise<string | null> => {
     const t0 = performance.now();
+    const controller = new AbortController();
+    speakFetchesRef.current.add(controller);
     try {
       const r = await fetch("/api/speak", {
         method: "POST",
+        signal: controller.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text }),
       });
@@ -284,6 +291,8 @@ function Workspace() {
       return url;
     } catch {
       return null;
+    } finally {
+      speakFetchesRef.current.delete(controller);
     }
   }, []);
 
@@ -317,16 +326,20 @@ function Workspace() {
     if (url) {
       const a = new Audio(url);
       a.playbackRate = Math.min(1.3, Math.max(0.85, t.rate));
-      a.onended = () => {
+      const release = () => {
         URL.revokeObjectURL(url);
         next();
       };
-      a.onerror = next;
+      a.onended = release;
+      a.onerror = release;
       audioRef.current = a;
       try {
         await a.play();
         return;
       } catch {
+        a.pause();
+        URL.revokeObjectURL(url);
+        if (audioRef.current === a) audioRef.current = null;
         /* fall through to device voice */
       }
     }
