@@ -90,7 +90,7 @@ const SPEED_MODES = [
 type SpeedMode = (typeof SPEED_MODES)[number];
 const STUCK_AFTER_MS = 15000; // no screen change for this long -> offer help
 const VAD_SILENCE_MS = 700;
-const VAD_MIN_RMS = 0.012;
+const VAD_MIN_RMS = 0.008;
 type AudioLevel = "quiet" | "low" | "medium" | "high";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -129,6 +129,7 @@ function Workspace() {
   const [audioLevel, setAudioLevel] = useState<AudioLevel>("quiet");
   const [interim, setInterim] = useState("");
   const [input, setInput] = useState("");
+  const [messageQueued, setMessageQueued] = useState(false);
   const [search, setSearch] = useState("");
   const [panelOpen, setPanelOpen] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -203,6 +204,7 @@ function Workspace() {
       busyRef.current = false;
       autoInFlightRef.current = false;
       pendingRef.current = null;
+      setMessageQueued(false);
       streamDoneRef.current = true;
       if (modeRef.current === "thinking") setMode(micWantedRef.current ? "listening" : "idle");
     }
@@ -266,6 +268,7 @@ function Workspace() {
       busyRef.current = false;
       autoInFlightRef.current = false;
       pendingRef.current = null;
+      setMessageQueued(false);
       streamDoneRef.current = true;
     }
     replyRef.current = "";
@@ -395,11 +398,17 @@ function Workspace() {
           // Your words beat a background screen check: cancel the stale one and answer you now.
           genRef.current++;
           streamAbortRef.current?.abort();
+          busyRef.current = false;
+          autoInFlightRef.current = false;
+          streamDoneRef.current = true;
+          pendingRef.current = null;
         } else {
           pendingRef.current = opts;
+          setMessageQueued(true);
           return;
         }
       }
+      setMessageQueued(false);
       const gen = ++genRef.current;
       const started = performance.now();
       busyRef.current = true;
@@ -539,7 +548,10 @@ function Workspace() {
           autoInFlightRef.current = false;
           const next = pendingRef.current;
           pendingRef.current = null;
-          if (next) void sendRef.current(next);
+          if (next) {
+            setMessageQueued(false);
+            void sendRef.current(next);
+          }
         }
       }
     },
@@ -653,7 +665,7 @@ function Workspace() {
   }, [releaseMicResources]);
 
   const interruptForUser = useCallback(() => {
-    if (modeRef.current !== "speaking" && modeRef.current !== "thinking") return;
+    if (!busyRef.current && !playingRef.current && modeRef.current !== "speaking" && modeRef.current !== "thinking") return;
     haltAudio();
     if (busyRef.current) {
       genRef.current++;
@@ -661,6 +673,7 @@ function Workspace() {
       busyRef.current = false;
       autoInFlightRef.current = false;
       pendingRef.current = null;
+      setMessageQueued(false);
       streamDoneRef.current = true;
     }
     replyRef.current = "";
@@ -1186,12 +1199,12 @@ function Workspace() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => (mode === "speaking" ? stopSpeaking() : micOn ? stopMic() : void startMic())}
+                  onClick={() => (micOn ? stopMic() : void startMic())}
                   className={cn(
                     "inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs",
                     micOn ? "bg-primary text-primary-foreground" : "hover:bg-accent text-muted-foreground",
                   )}
-                  aria-label={mode === "speaking" ? "Stop Melo speaking" : micOn ? "Mute microphone" : "Talk to Melo"}
+                  aria-label={micOn ? "Mute microphone" : "Talk to Melo"}
                 >
                   {mode === "thinking" ? (
                     <Loader2 className="size-4 animate-spin" />
@@ -1205,11 +1218,17 @@ function Workspace() {
                   {statusLabel}
                 </button>
               </div>
-              <button type="submit" disabled={!input.trim() || mode === "thinking"} aria-label="Send" className="grid size-8 place-items-center rounded-lg bg-primary text-primary-foreground disabled:opacity-40">
+              {mode === "speaking" && (
+                <button type="button" onClick={stopSpeaking} aria-label="Stop Melo speaking" className="rounded-lg px-2 py-1.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground">
+                  Stop voice
+                </button>
+              )}
+              <button type="submit" disabled={!input.trim()} aria-label="Send" className="grid size-8 place-items-center rounded-lg bg-primary text-primary-foreground disabled:opacity-40">
                 <ArrowUp className="size-4" />
               </button>
             </div>
           </form>
+          {messageQueued && <p role="status" className="mt-2 text-center text-xs text-muted-foreground">Your message is queued — Melo will answer it next.</p>}
         </div>
       </main>
 
