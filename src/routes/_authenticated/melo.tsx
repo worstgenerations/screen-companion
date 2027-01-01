@@ -955,7 +955,19 @@ function Workspace() {
 
   const latestAssistantTurnId = [...turns].reverse().find((turn) => turn.role === "assistant")?.id;
   const statusLabel =
-    mode === "listening" ? "Listening" : mode === "thinking" ? "Thinking" : mode === "speaking" ? "Melo speaking" : micOn ? "Listening" : "Talk";
+    micOn
+      ? mode === "thinking"
+        ? "Listening · Melo thinking"
+        : mode === "speaking"
+          ? "Listening · Melo speaking"
+          : "Listening"
+      : mode === "listening"
+        ? "Listening"
+        : mode === "thinking"
+          ? "Thinking"
+          : mode === "speaking"
+            ? "Melo speaking"
+            : "Talk";
 
   return (
     <div className="flex h-screen overflow-hidden bg-background text-foreground">
@@ -1206,7 +1218,7 @@ function Workspace() {
                   )}
                   aria-label={micOn ? "Mute microphone" : "Talk to Melo"}
                 >
-                  {mode === "thinking" ? (
+                  {mode === "thinking" && !micOn ? (
                     <Loader2 className="size-4 animate-spin" />
                   ) : (
                     <span className="orb-stage grid size-5 shrink-0 place-items-center" data-mode={mode} data-voice-level={audioLevel} aria-hidden="true">
